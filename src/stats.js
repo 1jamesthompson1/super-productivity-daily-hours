@@ -1,0 +1,187 @@
+'use strict';
+
+/**
+ * Pure helpers for the Super Productivity Daily Hours plugin.
+ * Kept free of Obsidian imports so they can be tested with plain Node.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+function backupCandidates() {
+  const home = os.homedir();
+  return [
+    path.join(home, 'snap/superproductivity/common/.config/superProductivity/backups'),
+    path.join(home, '.config/superProductivity/backups'),
+    path.join(home, '.var/app/com.super_productivity.SuperProductivity/config/superProductivity/backups'),
+    path.join(home, 'Library/Application Support/superproductivity/backups'),
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'superProductivity/backups') : null,
+  ].filter(Boolean);
+}
+
+function looksLikeBackup(data) {
+  return Boolean(
+    data
+    && typeof data === 'object'
+    && data.task && typeof data.task === 'object' && data.task.entities && typeof data.task.entities === 'object'
+    && data.project && typeof data.project === 'object' && data.project.entities && typeof data.project.entities === 'object',
+  );
+}
+
+function unwrapBackup(data) {
+  if (data && typeof data === 'object' && looksLikeBackup(data.data)) {
+    return data.data;
+  }
+  return data;
+}
+
+function findLatestBackup(backupDir) {
+  const dirs = backupDir ? [backupDir] : backupCandidates();
+  const errors = [];
+
+  for (const dir of dirs) {
+    let entries;
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+      entries = fs.readdirSync(dir);
+    } catch (error) {
+      errors.push(String(error));
+      continue;
+    }
+
+    const files = entries
+      .filter((name) => name.toLowerCase().endsWith('.json'))
+      .map((name) => {
+        const filePath = path.join(dir, name);
+        try {
+          return { filePath, modified: fs.statSync(filePath).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.modified - a.modified)
+      .slice(0, 8);
+
+    for (const file of files) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(file.filePath, 'utf8'));
+        const data = unwrapBackup(raw);
+        if (!looksLikeBackup(data)) continue;
+        return {
+          filePath: file.filePath,
+          dir,
+          data,
+          modified: new Date(file.modified),
+        };
+      } catch (error) {
+        errors.push(`${file.filePath}: ${error.message}`);
+      }
+    }
+  }
+
+  const detail = errors.length ? ` Last error: ${errors[errors.length - 1]}` : '';
+  throw new Error(`No Super Productivity backup found. Set the backup folder in the plugin settings.${detail}`);
+}
+
+/**
+ * Sum all tracked milliseconds per local calendar day, across active and
+ * archived tasks. Project identity is deliberately ignored.
+ */
+function extractDailyTotals(data) {
+  const taskScopes = [];
+  if (data.task && data.task.entities) taskScopes.push(data.task.entities);
+  for (const archiveKey of ['archiveYoung', 'archiveOld']) {
+    const archive = data[archiveKey];
+    if (archive && archive.task && archive.task.entities) {
+      taskScopes.push(archive.task.entities);
+    }
+  }
+
+  const byDay = Object.create(null);
+  let taskCount = 0;
+
+  for (const entities of taskScopes) {
+    for (const task of Object.values(entities)) {
+      if (!task || typeof task !== 'object') continue;
+      const spent = task.timeSpentOnDay;
+      if (!spent || typeof spent !== 'object' || Object.keys(spent).length === 0) continue;
+      taskCount += 1;
+
+      for (const [day, rawMs] of Object.entries(spent)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+        const ms = Number(rawMs);
+        if (!Number.isFinite(ms) || ms <= 0) continue;
+        byDay[day] = (byDay[day] || 0) + Math.round(ms);
+      }
+    }
+  }
+
+  return { byDay, taskCount };
+}
+
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+/** Decimal hours, max two decimal places, no trailing zeroes. */
+function formatHoursDecimal(milliseconds) {
+  const hours = Number(milliseconds) / 3_600_000;
+  const rounded = Math.round(hours * 100) / 100;
+  return rounded.toFixed(2).replace(/0+$/, '').replace(/\.$/, '') || '0';
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Insert or replace one frontmatter key without re-serialising the rest of the
+ * YAML. New metric fields are grouped after the existing metric_ lines.
+ */
+function upsertFrontmatterValue(content, key, value) {
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  if (!frontmatter) {
+    return `---\n${key}: ${value}\n---\n\n${content}`;
+  }
+
+  const body = frontmatter[1];
+  const lines = body.split(/\r?\n/);
+  const keyPattern = new RegExp(`^${escapeRegExp(key)}\\s*:`);
+
+  const existingIndex = lines.findIndex((line) => keyPattern.test(line));
+  if (existingIndex >= 0) {
+    lines[existingIndex] = `${key}: ${value}`;
+  } else {
+    let insertAt = lines.length;
+
+    // Keep metric fields together.
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      if (/^metric_[^:]*\s*:/.test(lines[index])) {
+        insertAt = index + 1;
+        break;
+      }
+    }
+
+    // Otherwise insert before tags.
+    if (insertAt === lines.length) {
+      const tagsIndex = lines.findIndex((line) => /^tags\s*:/.test(line));
+      if (tagsIndex >= 0) insertAt = tagsIndex;
+    }
+
+    lines.splice(insertAt, 0, `${key}: ${value}`);
+  }
+
+  const rest = content.slice(frontmatter[0].length);
+  return `---\n${lines.join('\n')}\n---\n${rest}`;
+}
+
+module.exports = {
+  backupCandidates,
+  findLatestBackup,
+  extractDailyTotals,
+  formatHoursDecimal,
+  upsertFrontmatterValue,
+  pad2,
+};

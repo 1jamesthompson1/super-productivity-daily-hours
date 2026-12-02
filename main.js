@@ -1,0 +1,602 @@
+'use strict';
+
+const stats = (() => {
+  const module = { exports: {} };
+  const exports = module.exports;
+/**
+ * Pure helpers for the Super Productivity Daily Hours plugin.
+ * Kept free of Obsidian imports so they can be tested with plain Node.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+function backupCandidates() {
+  const home = os.homedir();
+  return [
+    path.join(home, 'snap/superproductivity/common/.config/superProductivity/backups'),
+    path.join(home, '.config/superProductivity/backups'),
+    path.join(home, '.var/app/com.super_productivity.SuperProductivity/config/superProductivity/backups'),
+    path.join(home, 'Library/Application Support/superproductivity/backups'),
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'superProductivity/backups') : null,
+  ].filter(Boolean);
+}
+
+function looksLikeBackup(data) {
+  return Boolean(
+    data
+    && typeof data === 'object'
+    && data.task && typeof data.task === 'object' && data.task.entities && typeof data.task.entities === 'object'
+    && data.project && typeof data.project === 'object' && data.project.entities && typeof data.project.entities === 'object',
+  );
+}
+
+function unwrapBackup(data) {
+  if (data && typeof data === 'object' && looksLikeBackup(data.data)) {
+    return data.data;
+  }
+  return data;
+}
+
+function findLatestBackup(backupDir) {
+  const dirs = backupDir ? [backupDir] : backupCandidates();
+  const errors = [];
+
+  for (const dir of dirs) {
+    let entries;
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+      entries = fs.readdirSync(dir);
+    } catch (error) {
+      errors.push(String(error));
+      continue;
+    }
+
+    const files = entries
+      .filter((name) => name.toLowerCase().endsWith('.json'))
+      .map((name) => {
+        const filePath = path.join(dir, name);
+        try {
+          return { filePath, modified: fs.statSync(filePath).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.modified - a.modified)
+      .slice(0, 8);
+
+    for (const file of files) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(file.filePath, 'utf8'));
+        const data = unwrapBackup(raw);
+        if (!looksLikeBackup(data)) continue;
+        return {
+          filePath: file.filePath,
+          dir,
+          data,
+          modified: new Date(file.modified),
+        };
+      } catch (error) {
+        errors.push(`${file.filePath}: ${error.message}`);
+      }
+    }
+  }
+
+  const detail = errors.length ? ` Last error: ${errors[errors.length - 1]}` : '';
+  throw new Error(`No Super Productivity backup found. Set the backup folder in the plugin settings.${detail}`);
+}
+
+/**
+ * Sum all tracked milliseconds per local calendar day, across active and
+ * archived tasks. Project identity is deliberately ignored.
+ */
+function extractDailyTotals(data) {
+  const taskScopes = [];
+  if (data.task && data.task.entities) taskScopes.push(data.task.entities);
+  for (const archiveKey of ['archiveYoung', 'archiveOld']) {
+    const archive = data[archiveKey];
+    if (archive && archive.task && archive.task.entities) {
+      taskScopes.push(archive.task.entities);
+    }
+  }
+
+  const byDay = Object.create(null);
+  let taskCount = 0;
+
+  for (const entities of taskScopes) {
+    for (const task of Object.values(entities)) {
+      if (!task || typeof task !== 'object') continue;
+      const spent = task.timeSpentOnDay;
+      if (!spent || typeof spent !== 'object' || Object.keys(spent).length === 0) continue;
+      taskCount += 1;
+
+      for (const [day, rawMs] of Object.entries(spent)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+        const ms = Number(rawMs);
+        if (!Number.isFinite(ms) || ms <= 0) continue;
+        byDay[day] = (byDay[day] || 0) + Math.round(ms);
+      }
+    }
+  }
+
+  return { byDay, taskCount };
+}
+
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+/** Decimal hours, max two decimal places, no trailing zeroes. */
+function formatHoursDecimal(milliseconds) {
+  const hours = Number(milliseconds) / 3_600_000;
+  const rounded = Math.round(hours * 100) / 100;
+  return rounded.toFixed(2).replace(/0+$/, '').replace(/\.$/, '') || '0';
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Insert or replace one frontmatter key without re-serialising the rest of the
+ * YAML. New metric fields are grouped after the existing metric_ lines.
+ */
+function upsertFrontmatterValue(content, key, value) {
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  if (!frontmatter) {
+    return `---\n${key}: ${value}\n---\n\n${content}`;
+  }
+
+  const body = frontmatter[1];
+  const lines = body.split(/\r?\n/);
+  const keyPattern = new RegExp(`^${escapeRegExp(key)}\\s*:`);
+
+  const existingIndex = lines.findIndex((line) => keyPattern.test(line));
+  if (existingIndex >= 0) {
+    lines[existingIndex] = `${key}: ${value}`;
+  } else {
+    let insertAt = lines.length;
+
+    // Keep metric fields together.
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      if (/^metric_[^:]*\s*:/.test(lines[index])) {
+        insertAt = index + 1;
+        break;
+      }
+    }
+
+    // Otherwise insert before tags.
+    if (insertAt === lines.length) {
+      const tagsIndex = lines.findIndex((line) => /^tags\s*:/.test(line));
+      if (tagsIndex >= 0) insertAt = tagsIndex;
+    }
+
+    lines.splice(insertAt, 0, `${key}: ${value}`);
+  }
+
+  const rest = content.slice(frontmatter[0].length);
+  return `---\n${lines.join('\n')}\n---\n${rest}`;
+}
+
+module.exports = {
+  backupCandidates,
+  findLatestBackup,
+  extractDailyTotals,
+  formatHoursDecimal,
+  upsertFrontmatterValue,
+  pad2,
+};
+
+  return module.exports;
+})();
+
+const { Plugin, PluginSettingTab, Setting, Notice, TFile, normalizePath, moment } = require('obsidian');
+
+const PLUGIN_NAME = 'Super Productivity Daily Hours';
+
+const DEFAULT_SETTINGS = {
+  backupDir: '',
+  dailyNotesFolder: 'Daily notes',
+  dailyNoteFormat: 'YYYY/MM/YYYY-MM-DD',
+  frontmatterField: 'metric_hours-worked',
+  intervalMinutes: 15,
+  writeZeroDays: false,
+};
+
+module.exports = class SuperProductivityDailyHoursPlugin extends Plugin {
+  async onload() {
+    await this.loadSettings();
+
+    this.syncing = false;
+    this.pendingSync = false;
+    this._dailySyncTimer = null;
+    this._intervalId = null;
+
+    this.statusBar = this.addStatusBarItem();
+    this.statusBar.classList.add('mod-clickable');
+    this.statusBar.textContent = 'Hours: waiting';
+    this.statusBar.style.cursor = 'pointer';
+    this.statusBar.addEventListener('click', () => this.sync(true));
+
+    this.addSettingTab(new SPDailyHoursSettingTab(this.app, this));
+    this.addCommand({
+      id: 'sync-hours-now',
+      name: 'Sync hours worked now',
+      callback: () => this.sync(true),
+    });
+    this.addCommand({
+      id: 'show-today-daily-note-path',
+      name: "Show today's daily note path",
+      callback: () => this.showTodayPath(),
+    });
+    this.addRibbonIcon('clock', 'Sync hours worked from Super Productivity', () => this.sync(true));
+
+    this.app.workspace.onLayoutReady(() => {
+      this.sync(false);
+      this.startTimer();
+    });
+
+    this.registerEvent(this.app.vault.on('create', (file) => {
+      if (this.isDailyNotePath(file.path)) this.scheduleSync();
+    }));
+
+    this.register(() => {
+      if (this._dailySyncTimer) window.clearTimeout(this._dailySyncTimer);
+      if (this._intervalId) window.clearInterval(this._intervalId);
+    });
+  }
+
+  startTimer() {
+    if (this._intervalId) window.clearInterval(this._intervalId);
+    const minutes = Math.max(1, Number(this.settings.intervalMinutes) || 15);
+    this._intervalId = window.setInterval(() => this.sync(false), minutes * 60_000);
+    this.registerInterval(this._intervalId);
+  }
+
+  scheduleSync() {
+    if (this._dailySyncTimer) window.clearTimeout(this._dailySyncTimer);
+    this._dailySyncTimer = window.setTimeout(() => this.sync(false), 2500);
+  }
+
+  async loadSettings() {
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
+  }
+
+  isDailyNotePath(filePath) {
+    const folder = normalizePath(this.settings.dailyNotesFolder.trim()).replace(/\/+$/, '');
+    if (!folder) return false;
+    return filePath === folder || filePath.startsWith(`${folder}/`);
+  }
+
+  async sync(manual) {
+    if (this.syncing) {
+      this.pendingSync = true;
+      return;
+    }
+
+    this.syncing = true;
+    try {
+      const result = await this.performSync();
+      const now = new Date();
+      this.statusBar.textContent = `Hours: ${stats.pad2(now.getHours())}:${stats.pad2(now.getMinutes())}`;
+      if (manual) new Notice(result.message);
+    } catch (error) {
+      console.error(`[${PLUGIN_NAME}]`, error);
+      this.statusBar.textContent = 'Hours: error';
+      if (manual) new Notice(`${PLUGIN_NAME}: ${error.message || error}`);
+    } finally {
+      this.syncing = false;
+      if (this.pendingSync) {
+        this.pendingSync = false;
+        this.sync(false);
+      }
+    }
+  }
+
+  async performSync() {
+    if (!this.settings.dailyNotesFolder.trim()) {
+      throw new Error('Set the daily notes folder in the plugin settings.');
+    }
+
+    const found = stats.findLatestBackup(this.settings.backupDir.trim());
+    const { byDay, taskCount } = stats.extractDailyTotals(found.data);
+    const field = this.settings.frontmatterField.trim() || 'metric_hours-worked';
+    const dailyNotes = this.buildDailyNoteIndex();
+
+    const touched = new Set();
+    let updated = 0;
+    let unchanged = 0;
+    let missing = 0;
+
+    for (const [day, ms] of Object.entries(byDay).sort(([a], [b]) => a.localeCompare(b))) {
+      if (!(ms > 0)) continue;
+      const file = this.fileForDay(day) || dailyNotes.get(day);
+      if (!file) {
+        missing += 1;
+        continue;
+      }
+
+      const value = stats.formatHoursDecimal(ms);
+      const changed = await this.updateDailyNote(file, field, value);
+      if (changed) updated += 1;
+      else unchanged += 1;
+      touched.add(day);
+    }
+
+    if (this.settings.writeZeroDays) {
+      for (const [day, file] of dailyNotes) {
+        if (touched.has(day)) continue;
+        const changed = await this.updateDailyNote(file, field, '0');
+        if (changed) updated += 1;
+        else unchanged += 1;
+      }
+    } else {
+      // If a value was previously written for a day whose tracked time has
+      // since disappeared, reset it rather than leaving a stale number.
+      for (const [day, file] of dailyNotes) {
+        if (touched.has(day)) continue;
+        const existing = this.getFrontmatter(file)[field];
+        if (existing === undefined || existing === null || existing === '') continue;
+        const changed = await this.updateDailyNote(file, field, '0');
+        if (changed) updated += 1;
+        else unchanged += 1;
+      }
+    }
+
+    const parts = [
+      `${taskCount} task${taskCount === 1 ? '' : 's'} with time`,
+      `${updated} daily note${updated === 1 ? '' : 's'} updated`,
+      `${unchanged} unchanged`,
+    ];
+    if (missing > 0) {
+      parts.push(`${missing} tracked day${missing === 1 ? '' : 's'} without a daily note`);
+    }
+
+    return {
+      message: `${PLUGIN_NAME}: ${parts.join(' · ')}`,
+      byDay,
+      taskCount,
+      updated,
+      unchanged,
+      missing,
+      source: found.filePath,
+    };
+  }
+
+  buildDailyNoteIndex() {
+    const index = new Map();
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (!this.isDailyNotePath(file.path)) continue;
+      const frontmatter = this.getFrontmatter(file);
+      const day = this.normalizeDate(frontmatter.date) || this.dateFromPath(file.path);
+      if (day && !index.has(day)) index.set(day, file);
+    }
+    return index;
+  }
+
+  getFrontmatter(file) {
+    const cache = this.app.metadataCache.getFileCache(file);
+    return cache && cache.frontmatter ? cache.frontmatter : {};
+  }
+
+  normalizeDate(value) {
+    if (!value) return null;
+
+    if (typeof value === 'string') {
+      const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value.trim());
+      return match ? `${match[1]}-${match[2]}-${match[3]}` : null;
+    }
+
+    if (value instanceof Date) {
+      return `${value.getUTCFullYear()}-${stats.pad2(value.getUTCMonth() + 1)}-${stats.pad2(value.getUTCDate())}`;
+    }
+
+    if (typeof value === 'object' && typeof value.toISODate === 'function') {
+      return value.toISODate();
+    }
+
+    return null;
+  }
+
+  dateFromPath(filePath) {
+    const match = /(\d{4})-(\d{2})-(\d{2})/.exec(filePath);
+    return match ? `${match[1]}-${match[2]}-${match[3]}` : null;
+  }
+
+  expectedPathForDay(day) {
+    const folder = normalizePath(this.settings.dailyNotesFolder.trim()).replace(/\/+$/, '');
+    if (!folder) return null;
+
+    let format = this.settings.dailyNoteFormat.trim() || 'YYYY/MM/YYYY-MM-DD';
+    // Treat a trailing .md as a literal extension, not Moment's m/d tokens.
+    format = format.replace(/(?:\[\.\]|\.)(md)$/i, (_, extension) => `[.][${extension}]`);
+
+    const value = moment(day, 'YYYY-MM-DD', true);
+    if (!value.isValid()) return null;
+
+    let relative;
+    try {
+      relative = value.format(format);
+    } catch {
+      return null;
+    }
+
+    if (!relative.toLowerCase().endsWith('.md')) relative += '.md';
+    relative = relative.replace(/^\/+/, '');
+    return normalizePath(`${folder}/${relative}`);
+  }
+
+  fileForDay(day) {
+    const filePath = this.expectedPathForDay(day);
+    if (!filePath) return null;
+    const file = this.app.vault.getAbstractFileByPath(filePath);
+    return file instanceof TFile ? file : null;
+  }
+
+  showTodayPath() {
+    const day = moment().format('YYYY-MM-DD');
+    const expected = this.expectedPathForDay(day);
+    const file = this.fileForDay(day);
+
+    if (file) {
+      new Notice(`Today's daily note: ${file.path}`);
+    } else if (expected) {
+      new Notice(`Expected daily note: ${expected} (not found)`);
+    } else {
+      new Notice('Set the daily notes folder and format first.');
+    }
+  }
+
+  async updateDailyNote(file, field, value) {
+    let changed = false;
+    await this.app.vault.process(file, (data) => {
+      const next = stats.upsertFrontmatterValue(data, field, value);
+      if (next !== data) {
+        changed = true;
+        return next;
+      }
+      return data;
+    });
+    return changed;
+  }
+};
+
+class SPDailyHoursSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+
+    let pathPreview = null;
+    const updatePathPreview = () => {
+      if (!pathPreview) return;
+      const day = moment().format('YYYY-MM-DD');
+      const expected = this.plugin.expectedPathForDay(day);
+      if (!expected) {
+        pathPreview.textContent = 'Today’s path: set a daily notes folder and format first.';
+        return;
+      }
+      const exists = this.app.vault.getAbstractFileByPath(expected);
+      pathPreview.textContent = `Today’s path: ${expected}${exists ? '  ✓' : '  (not found yet)'}`;
+    };
+
+    containerEl.createEl('h2', { text: PLUGIN_NAME });
+    containerEl.createEl('p', {
+      text: 'Reads the newest Super Productivity backup on this computer and writes total hours worked into the frontmatter of existing daily notes. It does not create notes, store project data, or write a dashboard.',
+    });
+
+    new Setting(containerEl)
+      .setName('Backup folder')
+      .setDesc('Leave blank to auto-detect the Snap, Flatpak, or normal config location.')
+      .addText((text) => text
+        .setPlaceholder('Auto-detect')
+        .setValue(this.plugin.settings.backupDir)
+        .onChange(async (value) => {
+          this.plugin.settings.backupDir = value.trim();
+          await this.plugin.saveSettings();
+        }))
+      .addButton((button) => button
+        .setButtonText('Detect')
+        .onClick(async () => {
+          try {
+            const found = stats.findLatestBackup('');
+            this.plugin.settings.backupDir = found.dir;
+            await this.plugin.saveSettings();
+            this.display();
+            new Notice(`Found backups in ${found.dir}`);
+          } catch (error) {
+            new Notice(error.message || String(error));
+          }
+        }));
+
+    new Setting(containerEl)
+      .setName('Daily notes folder')
+      .setDesc('Only notes under this folder are updated. Missing daily notes are skipped, never created.')
+      .addText((text) => text
+        .setPlaceholder('Daily notes')
+        .setValue(this.plugin.settings.dailyNotesFolder)
+        .onChange(async (value) => {
+          this.plugin.settings.dailyNotesFolder = value.trim();
+          await this.plugin.saveSettings();
+          updatePathPreview();
+        }));
+
+    new Setting(containerEl)
+      .setName('Daily note path format')
+      .setDesc('Full Moment.js format, the same tokens Periodic Notes and Templater use. Examples: YYYY/MM/YYYY-MM-DD, [Daily] YYYY-MM-DD, YYYY/MM/DD dddd.')
+      .addText((text) => text
+        .setPlaceholder('YYYY/MM/YYYY-MM-DD')
+        .setValue(this.plugin.settings.dailyNoteFormat)
+        .onChange(async (value) => {
+          this.plugin.settings.dailyNoteFormat = value.trim();
+          await this.plugin.saveSettings();
+          updatePathPreview();
+        }));
+
+    pathPreview = containerEl.createEl('p', { cls: 'setting-item-description' });
+    pathPreview.style.fontFamily = 'var(--font-monospace)';
+    pathPreview.style.wordBreak = 'break-all';
+    updatePathPreview();
+
+    new Setting(containerEl)
+      .setName('Frontmatter field')
+      .setDesc('Numeric field to write. Keep the metric_ prefix so the weekly/monthly reviews pick it up automatically.')
+      .addText((text) => text
+        .setPlaceholder('metric_hours-worked')
+        .setValue(this.plugin.settings.frontmatterField)
+        .onChange(async (value) => {
+          this.plugin.settings.frontmatterField = value.trim();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('Sync interval')
+      .setDesc('Minutes between automatic syncs while Obsidian is open.')
+      .addSlider((slider) => slider
+        .setLimits(5, 120, 5)
+        .setValue(Number(this.plugin.settings.intervalMinutes) || 15)
+        .setDynamicTooltip()
+        .onChange(async (value) => {
+          this.plugin.settings.intervalMinutes = value;
+          await this.plugin.saveSettings();
+          this.plugin.startTimer();
+        }));
+
+    new Setting(containerEl)
+      .setName('Write 0 for days with no tracked time')
+      .setDesc('Off by default: blank days stay blank. Turn on if you want every existing daily note to have an explicit 0.')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.writeZeroDays)
+        .onChange(async (value) => {
+          this.plugin.settings.writeZeroDays = value;
+          await this.plugin.saveSettings();
+          this.plugin.sync(false);
+        }));
+
+    new Setting(containerEl)
+      .setName('Sync now')
+      .setDesc('Read the latest backup and update the daily-note frontmatter.')
+      .addButton((button) => button
+        .setButtonText('Sync now')
+        .setCta()
+        .onClick(() => this.plugin.sync(true)));
+
+    containerEl.createEl('h3', { text: 'How it works' });
+    containerEl.createEl('p', {
+      text: 'For each day with tracked time, the plugin adds or replaces one frontmatter field on the matching daily note. The value is decimal hours, e.g. 6.83. Your existing weekly and monthly Dataview blocks already aggregate every numeric metric_* field, so no template changes are needed.',
+    });
+    containerEl.createEl('p', {
+      text: 'Task titles and projects are not exported. The plugin never writes to Super Productivity and never contacts SuperSync. It only runs while Obsidian is open.',
+    });
+  }
+}
