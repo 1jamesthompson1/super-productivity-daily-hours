@@ -91,6 +91,12 @@ function findLatestBackup(backupDir) {
 /**
  * Sum all tracked milliseconds per local calendar day, across active and
  * archived tasks. Project identity is deliberately ignored.
+ *
+ * Super Productivity rolls subtask time up into the parent task, so adding
+ * parent and child time would double-count it. For each top-level task we take
+ * the larger of its own roll-up and the summed time of its children. This also
+ * handles old data where a parent roll-up is missing or smaller than its
+ * children.
  */
 function extractDailyTotals(data) {
   const taskScopes = [];
@@ -102,23 +108,59 @@ function extractDailyTotals(data) {
     }
   }
 
-  const byDay = Object.create(null);
-  let taskCount = 0;
-
+  const allTasks = new Map();
   for (const entities of taskScopes) {
-    for (const task of Object.values(entities)) {
-      if (!task || typeof task !== 'object') continue;
-      const spent = task.timeSpentOnDay;
-      if (!spent || typeof spent !== 'object' || Object.keys(spent).length === 0) continue;
-      taskCount += 1;
-
-      for (const [day, rawMs] of Object.entries(spent)) {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
-        const ms = Number(rawMs);
-        if (!Number.isFinite(ms) || ms <= 0) continue;
-        byDay[day] = (byDay[day] || 0) + Math.round(ms);
-      }
+    for (const [id, task] of Object.entries(entities)) {
+      if (task && typeof task === 'object') allTasks.set(id, task);
     }
+  }
+
+  const days = new Set();
+  let taskCount = 0;
+  for (const task of allTasks.values()) {
+    const spent = task.timeSpentOnDay;
+    if (!spent || typeof spent !== 'object' || Object.keys(spent).length === 0) continue;
+    taskCount += 1;
+    for (const day of Object.keys(spent)) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(day)) days.add(day);
+    }
+  }
+
+  const topLevel = [];
+  for (const [id, task] of allTasks) {
+    if (!task.parentId || !allTasks.has(task.parentId)) {
+      topLevel.push([id, task]);
+    }
+  }
+
+  const memo = new Map();
+  const effectiveMs = (taskId, task, day, stack) => {
+    const key = `${taskId}\u0000${day}`;
+    if (memo.has(key)) return memo.get(key);
+
+    const own = Number((task.timeSpentOnDay || {})[day] || 0);
+    let childTotal = 0;
+    const childIds = Array.isArray(task.subTaskIds) ? task.subTaskIds : [];
+    for (const childId of childIds) {
+      const child = allTasks.get(childId);
+      if (!child || stack.has(childId)) continue;
+      stack.add(childId);
+      childTotal += effectiveMs(childId, child, day, stack);
+      stack.delete(childId);
+    }
+
+    const value = Math.max(Number.isFinite(own) ? own : 0, childTotal);
+    memo.set(key, value);
+    return value;
+  };
+
+  const byDay = Object.create(null);
+  for (const day of [...days].sort()) {
+    let total = 0;
+    for (const [taskId, task] of topLevel) {
+      total += effectiveMs(taskId, task, day, new Set([taskId]));
+    }
+    if (total > 0) byDay[day] = Math.round(total);
   }
 
   return { byDay, taskCount };

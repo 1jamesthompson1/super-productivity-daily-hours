@@ -9,7 +9,7 @@ Obsidian desktop plugin that reads the newest Super Productivity backup and writ
 3. Enable **Super Productivity Daily Hours** in Settings → Community plugins.
 4. Set the daily notes folder and Moment path format in the plugin settings. The settings tab shows the exact path it will use.
 
-Desktop only. It reads Super Productivity’s local automatic backups and writes no project or task data to the vault.
+Desktop only. It reads Super Productivity’s local automatic backups and writes no project or task data to the vault. Parent-task time already includes subtasks, so each top-level task is counted once rather than double-counting parent and child time.
 
 ## Build
 
