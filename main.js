@@ -112,31 +112,38 @@ function listProjects(data) {
 }
 
 function normalizeProjectFilter(filter) {
-  const mode = filter && (filter.mode === 'include' || filter.mode === 'exclude')
-    ? filter.mode
-    : 'all';
-  const projectIds = new Set(
-    filter && Array.isArray(filter.projectIds)
-      ? filter.projectIds.filter((id) => typeof id === 'string' && id)
+  const includeProjectIds = new Set(
+    filter && Array.isArray(filter.includeProjectIds)
+      ? filter.includeProjectIds.filter((id) => typeof id === 'string' && id)
       : [],
   );
-  return { mode, projectIds };
+  const excludeProjectIds = new Set(
+    filter && Array.isArray(filter.excludeProjectIds)
+      ? filter.excludeProjectIds.filter((id) => typeof id === 'string' && id)
+      : [],
+  );
+  return { includeProjectIds, excludeProjectIds };
 }
 
 function projectFilterPredicate(filter) {
-  const { mode, projectIds } = normalizeProjectFilter(filter);
-  if (mode === 'all') return () => true;
+  const { includeProjectIds, excludeProjectIds } = normalizeProjectFilter(filter);
+  if (includeProjectIds.size === 0 && excludeProjectIds.size === 0) return () => true;
 
   return (task) => {
     const projectId = task && typeof task.projectId === 'string' ? task.projectId : null;
-    const selected = Boolean(projectId && projectIds.has(projectId));
-    return mode === 'include' ? selected : !selected;
+    // Included projects take priority. If none are selected, exclude the
+    // selected projects from the full set.
+    if (includeProjectIds.size > 0) {
+      return Boolean(projectId && includeProjectIds.has(projectId));
+    }
+    return !(projectId && excludeProjectIds.has(projectId));
   };
 }
 
 /**
  * Sum tracked milliseconds per local calendar day, across active and archived
- * tasks, optionally filtered by project.
+ * tasks, optionally filtered by project. Included projects take priority; when
+ * none are selected, excluded projects are removed instead.
  *
  * Super Productivity rolls subtask time up into the parent task, so adding
  * parent and child time would double-count it. For each top-level task we take
@@ -296,9 +303,15 @@ const DEFAULT_SETTINGS = {
   frontmatterField: 'metric_hours-worked',
   intervalMinutes: 15,
   writeZeroDays: false,
-  projectFilterMode: 'all',
-  projectIds: [],
+  includeProjectIds: [],
+  excludeProjectIds: [],
 };
+
+function normalizeProjectIds(value) {
+  return Array.isArray(value)
+    ? value.filter((id) => typeof id === 'string' && id)
+    : [];
+}
 
 module.exports = class SuperProductivityDailyHoursPlugin extends Plugin {
   async onload() {
@@ -356,15 +369,25 @@ module.exports = class SuperProductivityDailyHoursPlugin extends Plugin {
   }
 
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
-    if (!Array.isArray(this.settings.projectIds)) {
-      this.settings.projectIds = [];
-    } else {
-      this.settings.projectIds = this.settings.projectIds.filter((id) => typeof id === 'string' && id);
+    const loaded = await this.loadData();
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
+
+    const hadNewLists = Boolean(
+      loaded
+      && (Array.isArray(loaded.includeProjectIds) || Array.isArray(loaded.excludeProjectIds)),
+    );
+    if (!hadNewLists && loaded && Array.isArray(loaded.projectIds)) {
+      if (loaded.projectFilterMode === 'include') {
+        this.settings.includeProjectIds = normalizeProjectIds(loaded.projectIds);
+      } else if (loaded.projectFilterMode === 'exclude') {
+        this.settings.excludeProjectIds = normalizeProjectIds(loaded.projectIds);
+      }
     }
-    if (!['all', 'include', 'exclude'].includes(this.settings.projectFilterMode)) {
-      this.settings.projectFilterMode = 'all';
-    }
+
+    this.settings.includeProjectIds = normalizeProjectIds(this.settings.includeProjectIds);
+    this.settings.excludeProjectIds = normalizeProjectIds(this.settings.excludeProjectIds);
+    delete this.settings.projectFilterMode;
+    delete this.settings.projectIds;
   }
 
   async saveSettings() {
@@ -408,13 +431,12 @@ module.exports = class SuperProductivityDailyHoursPlugin extends Plugin {
     }
 
     const found = stats.findLatestBackup(this.settings.backupDir.trim());
-    const mode = this.settings.projectFilterMode;
-    const projectIds = this.settings.projectIds;
-    if (mode === 'include' && projectIds.length === 0) {
-      throw new Error('Choose at least one project to include, or set the project filter to “All projects”.');
-    }
-
-    const { byDay, taskCount } = stats.extractDailyTotals(found.data, { mode, projectIds });
+    const includeProjectIds = this.settings.includeProjectIds;
+    const excludeProjectIds = this.settings.excludeProjectIds;
+    const { byDay, taskCount } = stats.extractDailyTotals(found.data, {
+      includeProjectIds,
+      excludeProjectIds,
+    });
     const field = this.settings.frontmatterField.trim() || 'metric_hours-worked';
     const dailyNotes = this.buildDailyNoteIndex();
 
@@ -463,9 +485,12 @@ module.exports = class SuperProductivityDailyHoursPlugin extends Plugin {
       `${updated} daily note${updated === 1 ? '' : 's'} updated`,
       `${unchanged} unchanged`,
     ];
-    if (mode !== 'all') {
-      const count = projectIds.length;
-      parts.splice(1, 0, `${mode === 'include' ? 'including' : 'excluding'} ${count} project${count === 1 ? '' : 's'}`);
+    if (includeProjectIds.length > 0) {
+      const count = includeProjectIds.length;
+      parts.splice(1, 0, `including ${count} project${count === 1 ? '' : 's'}`);
+    } else if (excludeProjectIds.length > 0) {
+      const count = excludeProjectIds.length;
+      parts.splice(1, 0, `excluding ${count} project${count === 1 ? '' : 's'}`);
     }
     if (missing > 0) {
       parts.push(`${missing} tracked day${missing === 1 ? '' : 's'} without a daily note`);
@@ -674,22 +699,10 @@ class SPDailyHoursSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Project filter')
-      .setDesc('Count all projects, only the selected projects below, or all projects except the selected ones.')
-      .addDropdown((dropdown) => dropdown
-        .addOption('all', 'All projects')
-        .addOption('include', 'Only selected projects')
-        .addOption('exclude', 'All except selected projects')
-        .setValue(this.plugin.settings.projectFilterMode)
-        .onChange(async (value) => {
-          this.plugin.settings.projectFilterMode = value;
-          await this.plugin.saveSettings();
-          if (value !== 'include' || this.plugin.settings.projectIds.length > 0) {
-            this.plugin.scheduleSync();
-          }
-        }));
+      .setDesc('Tick projects under Include to count only those. If Include is empty, ticked Exclude projects are left out. If both lists are empty, all projects count.');
 
-    const projectListEl = containerEl.createDiv();
-    this.renderProjectList(projectListEl);
+    const projectListsEl = containerEl.createDiv();
+    this.renderProjectLists(projectListsEl);
 
     new Setting(containerEl)
       .setName('Sync interval')
@@ -728,14 +741,14 @@ class SPDailyHoursSettingTab extends PluginSettingTab {
       text: 'For each day with tracked time, the plugin adds or replaces one frontmatter field on the matching daily note. The value is decimal hours, e.g. 6.83. Your existing weekly and monthly Dataview blocks already aggregate every numeric metric_* field, so no template changes are needed.',
     });
     containerEl.createEl('p', {
-      text: 'Project filters match the Super Productivity project assigned to each task. Subtasks stay with their parent project, so the whole task subtree is included or excluded together.',
+      text: 'Include projects take priority: if any are ticked, only those count. If Include is empty, Exclude projects are removed from the total. If both lists are empty, every project counts. Subtasks stay with their parent project, so the whole task subtree is included or excluded together.',
     });
     containerEl.createEl('p', {
       text: 'Task titles and projects are not exported. Project names are only read to build this picker, and only the selected project IDs are saved locally. The plugin never writes to Super Productivity and never contacts SuperSync. It only runs while Obsidian is open.',
     });
   }
 
-  renderProjectList(containerEl) {
+  renderProjectLists(containerEl) {
     containerEl.empty();
 
     let found = null;
@@ -747,77 +760,132 @@ class SPDailyHoursSettingTab extends PluginSettingTab {
     }
 
     const projects = found ? stats.listProjects(found.data) : [];
-    const selected = new Set(this.plugin.settings.projectIds);
+    const included = new Set(this.plugin.settings.includeProjectIds);
+    const excluded = new Set(this.plugin.settings.excludeProjectIds);
 
-    const saveSelection = async () => {
-      this.plugin.settings.projectIds = [...selected];
+    const save = async () => {
+      this.plugin.settings.includeProjectIds = [...included];
+      this.plugin.settings.excludeProjectIds = [...excluded];
       await this.plugin.saveSettings();
-      if (this.plugin.settings.projectFilterMode !== 'include' || selected.size > 0) {
-        this.plugin.scheduleSync();
-      }
+      this.plugin.scheduleSync();
+      updateSummary();
     };
 
     new Setting(containerEl)
       .setName('Projects')
       .setDesc(found
-        ? `Loaded ${projects.length} project${projects.length === 1 ? '' : 's'} from the newest Super Productivity backup. Tick the projects used by the filter above.`
+        ? `Loaded ${projects.length} project${projects.length === 1 ? '' : 's'} from the newest Super Productivity backup.`
         : `Could not read the newest backup: ${loadError}`)
       .addButton((button) => button
         .setButtonText('Refresh')
         .onClick(() => {
           try {
             const refreshed = stats.findLatestBackup(this.plugin.settings.backupDir.trim());
-            this.renderProjectList(containerEl);
-            new Notice(`Loaded ${stats.listProjects(refreshed.data).length} projects from Super Productivity.`);
+            const count = stats.listProjects(refreshed.data).length;
+            this.renderProjectLists(containerEl);
+            new Notice(`Loaded ${count} project${count === 1 ? '' : 's'} from Super Productivity.`);
           } catch (error) {
-            this.renderProjectList(containerEl);
+            this.renderProjectLists(containerEl);
             new Notice(error.message || String(error));
           }
-        }))
-      .addButton((button) => button
-        .setButtonText('Select all')
-        .setDisabled(projects.length === 0)
-        .onClick(async () => {
-          for (const project of projects) selected.add(project.id);
-          await saveSelection();
-          this.renderProjectList(containerEl);
-        }))
-      .addButton((button) => button
-        .setButtonText('Clear')
-        .setDisabled(selected.size === 0)
-        .onClick(async () => {
-          selected.clear();
-          await saveSelection();
-          this.renderProjectList(containerEl);
         }));
 
-    if (found && projects.length === 0) {
-      containerEl.createEl('p', {
-        cls: 'setting-item-description',
-        text: 'No projects were found in the newest backup.',
-      });
-    }
+    const summaryEl = containerEl.createEl('p', { cls: 'setting-item-description' });
+    const updateSummary = () => {
+      let text;
+      if (included.size > 0) {
+        text = `Counting only ${included.size} included project${included.size === 1 ? '' : 's'}.`;
+        if (excluded.size > 0) {
+          text += ' The Exclude list is ignored while Include has projects.';
+        }
+      } else if (excluded.size > 0) {
+        text = `Counting all projects except ${excluded.size} excluded project${excluded.size === 1 ? '' : 's'}.`;
+      } else {
+        text = 'Counting all projects.';
+      }
+      summaryEl.setText(text);
+    };
 
-    for (const project of projects) {
-      const badges = [];
-      if (project.isArchived) badges.push('archived');
-      if (project.isHiddenFromMenu) badges.push('hidden from menu');
-      const suffix = badges.length ? ` (${badges.join(', ')})` : '';
+    const grid = containerEl.createDiv();
+    grid.style.display = 'grid';
+    grid.style.gridTemplateColumns = 'repeat(auto-fit, minmax(240px, 1fr))';
+    grid.style.gap = 'var(--size-4-4)';
 
-      new Setting(containerEl)
-        .setName(`${project.title}${suffix}`)
-        .addCheckbox((checkbox) => checkbox
-          .setValue(selected.has(project.id))
-          .onChange(async (value) => {
-            if (value) selected.add(project.id);
-            else selected.delete(project.id);
-            await saveSelection();
+    const buildList = (title, description, selected) => {
+      const section = grid.createDiv();
+
+      new Setting(section)
+        .setName(title)
+        .setDesc(description)
+        .addButton((button) => button
+          .setButtonText('Select all')
+          .setDisabled(projects.length === 0)
+          .onClick(async () => {
+            for (const project of projects) selected.add(project.id);
+            await save();
+            this.renderProjectLists(containerEl);
+          }))
+        .addButton((button) => button
+          .setButtonText('Clear')
+          .setDisabled(selected.size === 0)
+          .onClick(async () => {
+            selected.clear();
+            await save();
+            this.renderProjectLists(containerEl);
           }));
-    }
+
+      const listEl = section.createDiv();
+      listEl.style.maxHeight = '240px';
+      listEl.style.overflowY = 'auto';
+      listEl.style.border = '1px solid var(--background-modifier-border)';
+      listEl.style.borderRadius = 'var(--radius-s)';
+      listEl.style.padding = 'var(--size-4-2) var(--size-4-3)';
+
+      if (projects.length === 0) {
+        listEl.createEl('p', {
+          cls: 'setting-item-description',
+          text: found ? 'No projects were found in the newest backup.' : 'Fix the backup folder above to load projects.',
+        });
+        return;
+      }
+
+      for (const project of projects) {
+        const row = listEl.createEl('label');
+        row.style.display = 'flex';
+        row.style.alignItems = 'center';
+        row.style.gap = 'var(--size-4-2)';
+        row.style.padding = 'var(--size-2-2) 0';
+        row.style.cursor = 'pointer';
+
+        const checkbox = row.createEl('input', { type: 'checkbox' });
+        checkbox.checked = selected.has(project.id);
+        checkbox.addEventListener('change', async () => {
+          if (checkbox.checked) selected.add(project.id);
+          else selected.delete(project.id);
+          await save();
+        });
+
+        row.createEl('span', { text: project.title });
+
+        const badges = [];
+        if (project.isArchived) badges.push('archived');
+        if (project.isHiddenFromMenu) badges.push('hidden from menu');
+        if (badges.length > 0) {
+          const meta = row.createEl('span', {
+            cls: 'setting-item-description',
+            text: badges.join(' · '),
+          });
+          meta.style.marginInlineStart = 'auto';
+        }
+      }
+    };
+
+    buildList('Include projects', 'If any projects are ticked here, only these count.', included);
+    buildList('Exclude projects', 'Used only when Include is empty. These projects are left out.', excluded);
 
     if (found) {
       const known = new Set(projects.map((project) => project.id));
-      const unknown = [...selected].filter((id) => !known.has(id));
+      const unknown = [...included, ...excluded].filter((id) => !known.has(id));
       if (unknown.length > 0) {
         containerEl.createEl('p', {
           cls: 'setting-item-description',
@@ -825,5 +893,7 @@ class SPDailyHoursSettingTab extends PluginSettingTab {
         });
       }
     }
+
+    updateSummary();
   }
 }

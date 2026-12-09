@@ -13,7 +13,12 @@ Desktop only. It reads Super Productivity’s local automatic backups and writes
 
 ## Project filters
 
-By default every project counts. In the plugin settings you can switch the project filter to **Only selected projects** or **All except selected projects**. The project list is populated automatically from the newest Super Productivity backup, including archived projects; click **Refresh** after creating a new project.
+The settings tab has two project lists, both populated automatically from the newest Super Productivity backup (including archived projects):
+
+- **Include projects**: if any projects are ticked, only those projects count.
+- **Exclude projects**: used only when Include is empty; these projects are left out.
+
+If both lists are empty, every project counts. Click **Refresh** after creating a new project.
 
 Filtering uses the project assigned to each task. In Super Productivity subtasks inherit their parent’s project, so a task and its subtasks are always included or excluded together. Only the selected project IDs are saved in the plugin’s local settings.
 

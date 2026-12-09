@@ -109,31 +109,38 @@ function listProjects(data) {
 }
 
 function normalizeProjectFilter(filter) {
-  const mode = filter && (filter.mode === 'include' || filter.mode === 'exclude')
-    ? filter.mode
-    : 'all';
-  const projectIds = new Set(
-    filter && Array.isArray(filter.projectIds)
-      ? filter.projectIds.filter((id) => typeof id === 'string' && id)
+  const includeProjectIds = new Set(
+    filter && Array.isArray(filter.includeProjectIds)
+      ? filter.includeProjectIds.filter((id) => typeof id === 'string' && id)
       : [],
   );
-  return { mode, projectIds };
+  const excludeProjectIds = new Set(
+    filter && Array.isArray(filter.excludeProjectIds)
+      ? filter.excludeProjectIds.filter((id) => typeof id === 'string' && id)
+      : [],
+  );
+  return { includeProjectIds, excludeProjectIds };
 }
 
 function projectFilterPredicate(filter) {
-  const { mode, projectIds } = normalizeProjectFilter(filter);
-  if (mode === 'all') return () => true;
+  const { includeProjectIds, excludeProjectIds } = normalizeProjectFilter(filter);
+  if (includeProjectIds.size === 0 && excludeProjectIds.size === 0) return () => true;
 
   return (task) => {
     const projectId = task && typeof task.projectId === 'string' ? task.projectId : null;
-    const selected = Boolean(projectId && projectIds.has(projectId));
-    return mode === 'include' ? selected : !selected;
+    // Included projects take priority. If none are selected, exclude the
+    // selected projects from the full set.
+    if (includeProjectIds.size > 0) {
+      return Boolean(projectId && includeProjectIds.has(projectId));
+    }
+    return !(projectId && excludeProjectIds.has(projectId));
   };
 }
 
 /**
  * Sum tracked milliseconds per local calendar day, across active and archived
- * tasks, optionally filtered by project.
+ * tasks, optionally filtered by project. Included projects take priority; when
+ * none are selected, excluded projects are removed instead.
  *
  * Super Productivity rolls subtask time up into the parent task, so adding
  * parent and child time would double-count it. For each top-level task we take
