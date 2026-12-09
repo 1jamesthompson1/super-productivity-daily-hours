@@ -86,16 +86,64 @@ function findLatestBackup(backupDir) {
 }
 
 /**
- * Sum all tracked milliseconds per local calendar day, across active and
- * archived tasks. Project identity is deliberately ignored.
+ * List the projects stored in a Super Productivity backup. Used by the
+ * settings tab to populate the project picker. Archived and hidden projects
+ * are included because they can still own tracked time.
+ */
+function listProjects(data) {
+  const entities = data && data.project && data.project.entities;
+  if (!entities || typeof entities !== 'object') return [];
+
+  return Object.entries(entities)
+    .filter(([, project]) => project && typeof project === 'object')
+    .map(([id, project]) => ({
+      id,
+      title: String(project.title || project.name || id),
+      isArchived: Boolean(project.isArchived),
+      isHiddenFromMenu: Boolean(project.isHiddenFromMenu),
+    }))
+    .sort((a, b) => (
+      Number(a.isArchived) - Number(b.isArchived)
+      || a.title.localeCompare(b.title)
+    ));
+}
+
+function normalizeProjectFilter(filter) {
+  const mode = filter && (filter.mode === 'include' || filter.mode === 'exclude')
+    ? filter.mode
+    : 'all';
+  const projectIds = new Set(
+    filter && Array.isArray(filter.projectIds)
+      ? filter.projectIds.filter((id) => typeof id === 'string' && id)
+      : [],
+  );
+  return { mode, projectIds };
+}
+
+function projectFilterPredicate(filter) {
+  const { mode, projectIds } = normalizeProjectFilter(filter);
+  if (mode === 'all') return () => true;
+
+  return (task) => {
+    const projectId = task && typeof task.projectId === 'string' ? task.projectId : null;
+    const selected = Boolean(projectId && projectIds.has(projectId));
+    return mode === 'include' ? selected : !selected;
+  };
+}
+
+/**
+ * Sum tracked milliseconds per local calendar day, across active and archived
+ * tasks, optionally filtered by project.
  *
  * Super Productivity rolls subtask time up into the parent task, so adding
  * parent and child time would double-count it. For each top-level task we take
  * the larger of its own roll-up and the summed time of its children. This also
  * handles old data where a parent roll-up is missing or smaller than its
- * children.
+ * children. Subtasks inherit their parent's project in Super Productivity, so
+ * filtering the top-level task selects the whole subtree.
  */
-function extractDailyTotals(data) {
+function extractDailyTotals(data, filter) {
+  const matchesProject = projectFilterPredicate(filter);
   const taskScopes = [];
   if (data.task && data.task.entities) taskScopes.push(data.task.entities);
   for (const archiveKey of ['archiveYoung', 'archiveOld']) {
@@ -117,6 +165,7 @@ function extractDailyTotals(data) {
   for (const task of allTasks.values()) {
     const spent = task.timeSpentOnDay;
     if (!spent || typeof spent !== 'object' || Object.keys(spent).length === 0) continue;
+    if (!matchesProject(task)) continue;
     taskCount += 1;
     for (const day of Object.keys(spent)) {
       if (/^\d{4}-\d{2}-\d{2}$/.test(day)) days.add(day);
@@ -125,6 +174,7 @@ function extractDailyTotals(data) {
 
   const topLevel = [];
   for (const [id, task] of allTasks) {
+    if (!matchesProject(task)) continue;
     if (!task.parentId || !allTasks.has(task.parentId)) {
       topLevel.push([id, task]);
     }
@@ -222,6 +272,7 @@ function upsertFrontmatterValue(content, key, value) {
 module.exports = {
   backupCandidates,
   findLatestBackup,
+  listProjects,
   extractDailyTotals,
   formatHoursDecimal,
   upsertFrontmatterValue,

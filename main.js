@@ -89,16 +89,64 @@ function findLatestBackup(backupDir) {
 }
 
 /**
- * Sum all tracked milliseconds per local calendar day, across active and
- * archived tasks. Project identity is deliberately ignored.
+ * List the projects stored in a Super Productivity backup. Used by the
+ * settings tab to populate the project picker. Archived and hidden projects
+ * are included because they can still own tracked time.
+ */
+function listProjects(data) {
+  const entities = data && data.project && data.project.entities;
+  if (!entities || typeof entities !== 'object') return [];
+
+  return Object.entries(entities)
+    .filter(([, project]) => project && typeof project === 'object')
+    .map(([id, project]) => ({
+      id,
+      title: String(project.title || project.name || id),
+      isArchived: Boolean(project.isArchived),
+      isHiddenFromMenu: Boolean(project.isHiddenFromMenu),
+    }))
+    .sort((a, b) => (
+      Number(a.isArchived) - Number(b.isArchived)
+      || a.title.localeCompare(b.title)
+    ));
+}
+
+function normalizeProjectFilter(filter) {
+  const mode = filter && (filter.mode === 'include' || filter.mode === 'exclude')
+    ? filter.mode
+    : 'all';
+  const projectIds = new Set(
+    filter && Array.isArray(filter.projectIds)
+      ? filter.projectIds.filter((id) => typeof id === 'string' && id)
+      : [],
+  );
+  return { mode, projectIds };
+}
+
+function projectFilterPredicate(filter) {
+  const { mode, projectIds } = normalizeProjectFilter(filter);
+  if (mode === 'all') return () => true;
+
+  return (task) => {
+    const projectId = task && typeof task.projectId === 'string' ? task.projectId : null;
+    const selected = Boolean(projectId && projectIds.has(projectId));
+    return mode === 'include' ? selected : !selected;
+  };
+}
+
+/**
+ * Sum tracked milliseconds per local calendar day, across active and archived
+ * tasks, optionally filtered by project.
  *
  * Super Productivity rolls subtask time up into the parent task, so adding
  * parent and child time would double-count it. For each top-level task we take
  * the larger of its own roll-up and the summed time of its children. This also
  * handles old data where a parent roll-up is missing or smaller than its
- * children.
+ * children. Subtasks inherit their parent's project in Super Productivity, so
+ * filtering the top-level task selects the whole subtree.
  */
-function extractDailyTotals(data) {
+function extractDailyTotals(data, filter) {
+  const matchesProject = projectFilterPredicate(filter);
   const taskScopes = [];
   if (data.task && data.task.entities) taskScopes.push(data.task.entities);
   for (const archiveKey of ['archiveYoung', 'archiveOld']) {
@@ -120,6 +168,7 @@ function extractDailyTotals(data) {
   for (const task of allTasks.values()) {
     const spent = task.timeSpentOnDay;
     if (!spent || typeof spent !== 'object' || Object.keys(spent).length === 0) continue;
+    if (!matchesProject(task)) continue;
     taskCount += 1;
     for (const day of Object.keys(spent)) {
       if (/^\d{4}-\d{2}-\d{2}$/.test(day)) days.add(day);
@@ -128,6 +177,7 @@ function extractDailyTotals(data) {
 
   const topLevel = [];
   for (const [id, task] of allTasks) {
+    if (!matchesProject(task)) continue;
     if (!task.parentId || !allTasks.has(task.parentId)) {
       topLevel.push([id, task]);
     }
@@ -225,6 +275,7 @@ function upsertFrontmatterValue(content, key, value) {
 module.exports = {
   backupCandidates,
   findLatestBackup,
+  listProjects,
   extractDailyTotals,
   formatHoursDecimal,
   upsertFrontmatterValue,
@@ -245,6 +296,8 @@ const DEFAULT_SETTINGS = {
   frontmatterField: 'metric_hours-worked',
   intervalMinutes: 15,
   writeZeroDays: false,
+  projectFilterMode: 'all',
+  projectIds: [],
 };
 
 module.exports = class SuperProductivityDailyHoursPlugin extends Plugin {
@@ -304,6 +357,14 @@ module.exports = class SuperProductivityDailyHoursPlugin extends Plugin {
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    if (!Array.isArray(this.settings.projectIds)) {
+      this.settings.projectIds = [];
+    } else {
+      this.settings.projectIds = this.settings.projectIds.filter((id) => typeof id === 'string' && id);
+    }
+    if (!['all', 'include', 'exclude'].includes(this.settings.projectFilterMode)) {
+      this.settings.projectFilterMode = 'all';
+    }
   }
 
   async saveSettings() {
@@ -347,7 +408,13 @@ module.exports = class SuperProductivityDailyHoursPlugin extends Plugin {
     }
 
     const found = stats.findLatestBackup(this.settings.backupDir.trim());
-    const { byDay, taskCount } = stats.extractDailyTotals(found.data);
+    const mode = this.settings.projectFilterMode;
+    const projectIds = this.settings.projectIds;
+    if (mode === 'include' && projectIds.length === 0) {
+      throw new Error('Choose at least one project to include, or set the project filter to “All projects”.');
+    }
+
+    const { byDay, taskCount } = stats.extractDailyTotals(found.data, { mode, projectIds });
     const field = this.settings.frontmatterField.trim() || 'metric_hours-worked';
     const dailyNotes = this.buildDailyNoteIndex();
 
@@ -396,6 +463,10 @@ module.exports = class SuperProductivityDailyHoursPlugin extends Plugin {
       `${updated} daily note${updated === 1 ? '' : 's'} updated`,
       `${unchanged} unchanged`,
     ];
+    if (mode !== 'all') {
+      const count = projectIds.length;
+      parts.splice(1, 0, `${mode === 'include' ? 'including' : 'excluding'} ${count} project${count === 1 ? '' : 's'}`);
+    }
     if (missing > 0) {
       parts.push(`${missing} tracked day${missing === 1 ? '' : 's'} without a daily note`);
     }
@@ -534,7 +605,7 @@ class SPDailyHoursSettingTab extends PluginSettingTab {
 
     containerEl.createEl('h2', { text: PLUGIN_NAME });
     containerEl.createEl('p', {
-      text: 'Reads the newest Super Productivity backup on this computer and writes total hours worked into the frontmatter of existing daily notes. It does not create notes, store project data, or write a dashboard.',
+      text: 'Reads the newest Super Productivity backup on this computer and writes total hours worked into the frontmatter of existing daily notes. It does not create notes, export task titles, or write a dashboard.',
     });
 
     new Setting(containerEl)
@@ -602,6 +673,25 @@ class SPDailyHoursSettingTab extends PluginSettingTab {
         }));
 
     new Setting(containerEl)
+      .setName('Project filter')
+      .setDesc('Count all projects, only the selected projects below, or all projects except the selected ones.')
+      .addDropdown((dropdown) => dropdown
+        .addOption('all', 'All projects')
+        .addOption('include', 'Only selected projects')
+        .addOption('exclude', 'All except selected projects')
+        .setValue(this.plugin.settings.projectFilterMode)
+        .onChange(async (value) => {
+          this.plugin.settings.projectFilterMode = value;
+          await this.plugin.saveSettings();
+          if (value !== 'include' || this.plugin.settings.projectIds.length > 0) {
+            this.plugin.scheduleSync();
+          }
+        }));
+
+    const projectListEl = containerEl.createDiv();
+    this.renderProjectList(projectListEl);
+
+    new Setting(containerEl)
       .setName('Sync interval')
       .setDesc('Minutes between automatic syncs while Obsidian is open.')
       .addSlider((slider) => slider
@@ -638,7 +728,102 @@ class SPDailyHoursSettingTab extends PluginSettingTab {
       text: 'For each day with tracked time, the plugin adds or replaces one frontmatter field on the matching daily note. The value is decimal hours, e.g. 6.83. Your existing weekly and monthly Dataview blocks already aggregate every numeric metric_* field, so no template changes are needed.',
     });
     containerEl.createEl('p', {
-      text: 'Task titles and projects are not exported. The plugin never writes to Super Productivity and never contacts SuperSync. It only runs while Obsidian is open.',
+      text: 'Project filters match the Super Productivity project assigned to each task. Subtasks stay with their parent project, so the whole task subtree is included or excluded together.',
     });
+    containerEl.createEl('p', {
+      text: 'Task titles and projects are not exported. Project names are only read to build this picker, and only the selected project IDs are saved locally. The plugin never writes to Super Productivity and never contacts SuperSync. It only runs while Obsidian is open.',
+    });
+  }
+
+  renderProjectList(containerEl) {
+    containerEl.empty();
+
+    let found = null;
+    let loadError = null;
+    try {
+      found = stats.findLatestBackup(this.plugin.settings.backupDir.trim());
+    } catch (error) {
+      loadError = error.message || String(error);
+    }
+
+    const projects = found ? stats.listProjects(found.data) : [];
+    const selected = new Set(this.plugin.settings.projectIds);
+
+    const saveSelection = async () => {
+      this.plugin.settings.projectIds = [...selected];
+      await this.plugin.saveSettings();
+      if (this.plugin.settings.projectFilterMode !== 'include' || selected.size > 0) {
+        this.plugin.scheduleSync();
+      }
+    };
+
+    new Setting(containerEl)
+      .setName('Projects')
+      .setDesc(found
+        ? `Loaded ${projects.length} project${projects.length === 1 ? '' : 's'} from the newest Super Productivity backup. Tick the projects used by the filter above.`
+        : `Could not read the newest backup: ${loadError}`)
+      .addButton((button) => button
+        .setButtonText('Refresh')
+        .onClick(() => {
+          try {
+            const refreshed = stats.findLatestBackup(this.plugin.settings.backupDir.trim());
+            this.renderProjectList(containerEl);
+            new Notice(`Loaded ${stats.listProjects(refreshed.data).length} projects from Super Productivity.`);
+          } catch (error) {
+            this.renderProjectList(containerEl);
+            new Notice(error.message || String(error));
+          }
+        }))
+      .addButton((button) => button
+        .setButtonText('Select all')
+        .setDisabled(projects.length === 0)
+        .onClick(async () => {
+          for (const project of projects) selected.add(project.id);
+          await saveSelection();
+          this.renderProjectList(containerEl);
+        }))
+      .addButton((button) => button
+        .setButtonText('Clear')
+        .setDisabled(selected.size === 0)
+        .onClick(async () => {
+          selected.clear();
+          await saveSelection();
+          this.renderProjectList(containerEl);
+        }));
+
+    if (found && projects.length === 0) {
+      containerEl.createEl('p', {
+        cls: 'setting-item-description',
+        text: 'No projects were found in the newest backup.',
+      });
+    }
+
+    for (const project of projects) {
+      const badges = [];
+      if (project.isArchived) badges.push('archived');
+      if (project.isHiddenFromMenu) badges.push('hidden from menu');
+      const suffix = badges.length ? ` (${badges.join(', ')})` : '';
+
+      new Setting(containerEl)
+        .setName(`${project.title}${suffix}`)
+        .addCheckbox((checkbox) => checkbox
+          .setValue(selected.has(project.id))
+          .onChange(async (value) => {
+            if (value) selected.add(project.id);
+            else selected.delete(project.id);
+            await saveSelection();
+          }));
+    }
+
+    if (found) {
+      const known = new Set(projects.map((project) => project.id));
+      const unknown = [...selected].filter((id) => !known.has(id));
+      if (unknown.length > 0) {
+        containerEl.createEl('p', {
+          cls: 'setting-item-description',
+          text: `Selected IDs not found in the newest backup: ${unknown.join(', ')}`,
+        });
+      }
+    }
   }
 }
